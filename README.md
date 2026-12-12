@@ -1,18 +1,19 @@
 # qdivzero-gha-sync-retrieval
 
-GitHub Action that syncs tracked Markdown files from a repository into a
-QDivZero Retrieval database.
+GitHub Action that syncs tracked Markdown, PDFs, and other supported files from
+a repository into a QDivZero Retrieval database.
 
-The action sends one complete document per file. The Retrieval API splits the
-text into overlapping chunks, assigns chunk IDs, and replaces a document's
-previous chunks when the same ID is indexed again. The current API uses fixed
-character windows; it does not split on Markdown headings or code blocks.
+The action sends one document per file. Retrieval extracts text and tables from
+attachments, splits the resulting text into fixed, overlapping character
+windows, and replaces a document's previous chunks when the same ID is indexed
+again.
 
 ## Releases
 
-- `v2.0.0`: current release. Recommended for normal use. See the
+- `v2.1.0` adds direct file uploads for PDF, Office documents, and other supported
+  formats. [v2.1.0 release notes](https://github.com/QDivZero/qdivzero-gha-sync-retrieval/releases/tag/v2.1.0)
+- `v2.0.0` introduced server-side chunking and cleanup.
   [v2.0.0 release notes](https://github.com/QDivZero/qdivzero-gha-sync-retrieval/releases/tag/v2.0.0)
-  for the chunked API and cleanup changes.
 
 For stricter supply-chain control, pin the action to the release commit SHA.
 
@@ -48,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: QDivZero/qdivzero-gha-sync-retrieval@v2.0.0
+      - uses: QDivZero/qdivzero-gha-sync-retrieval@v2.1.0
         with:
           api-key: ${{ secrets.QDIVZERO_API_KEY }}
           database-slug: my-repo-docs
@@ -56,6 +57,27 @@ jobs:
 
 Use `database-id` instead of `database-slug` when you already know the database
 ID. Exactly one of the two inputs is required.
+
+### Sync PDFs and other attachments
+
+To sync Markdown, PDF and Word documents under `docs/`, add these inputs under
+`with` in the step above.
+
+```yaml
+extensions: md, pdf, docx
+paths: docs/**
+```
+
+For push-triggered workflows, include the attachment paths in the workflow's
+`on.push.paths` filter as well. For example, `docs/**` triggers sync for any
+change under that directory. For attachments stored in Git LFS, set `lfs: true`
+on the checkout step to fetch the original files.
+
+| Category | Supported extensions |
+| --- | --- |
+| Documents | `pdf`, `docx`, `dotx`, `pptx`, `potx`, `xlsx`, `odt`, `ott`, `ods`, `ots`, `odp`, `otp` |
+| Text and data | `md`, `csv`, `asciidoc`, `adoc`, `html`, `htm`, `xhtml`, `vtt`, `xml`, `json` |
+| Scans and images for OCR | `png`, `jpg`, `jpeg`, `tiff`, `tif`, `bmp`, `webp` |
 
 ## Inputs
 
@@ -65,9 +87,10 @@ ID. Exactly one of the two inputs is required.
 | `database-id` | One of | - | Retrieval database ID. |
 | `database-slug` | One of | - | Retrieval database slug, resolved through the list endpoint. |
 | `base-url` | No | `https://api.qdiv0.com` | QDivZero API base URL. |
-| `paths` | No | all tracked `.md` | Newline-separated include globs. |
+| `paths` | No | all tracked files with a selected extension | Newline-separated include globs. |
 | `exclude` | No | - | Newline-separated exclude globs. |
-| `batch-size` | No | `50` | Documents per `index-direct` request. |
+| `extensions` | No | `md` | Comma- or whitespace-separated extensions. Matching is case-insensitive, and leading dots are optional. |
+| `batch-size` | No | `50` | Markdown documents per `index-direct` request. |
 | `chunk-size` | No | API default | Maximum Unicode characters per chunk, between 1 and 20,000. Supply with `chunk-overlap`. |
 | `chunk-overlap` | No | API default | Characters shared by consecutive chunks, at most half of `chunk-size`. Supply with `chunk-size`. |
 | `prune` | No | `false` | Remove this action's previously indexed documents for tracked files that no longer exist within the selected paths. |
@@ -78,7 +101,7 @@ ID. Exactly one of the two inputs is required.
 | Output | Description |
 | --- | --- |
 | `database-id` | Resolved Retrieval database ID. |
-| `files` | Markdown files scanned. |
+| `files` | Matching tracked files scanned. |
 | `documents` | Documents sent to the API. |
 | `indexed` | Documents accepted by the API. |
 | `chunks-indexed` | Chunks reported by the API, or an empty string if the API does not report this count. |
@@ -86,21 +109,23 @@ ID. Exactly one of the two inputs is required.
 
 ## How it works
 
-- Enumerates tracked Markdown with `git ls-files`.
-- Sends one document per file with `id = md5(relative_path)` and the full
-  Markdown content.
+- Enumerates tracked files with `git ls-files` and applies `extensions`,
+  `paths`, and `exclude`.
+- Sends one document per file with `id = md5(relative_path)`.
+- Sends Markdown as text in JSON batches, bounded by request bytes and the
+  API's chunk-count limit. Uploads each attachment in its own multipart request
+  to the same `index-direct` endpoint for server-side extraction.
 - Adds file-level metadata: action, repository, path, ref, commit, title, and
   URL.
 - The Retrieval API splits text into 2,000-character chunks with 200-character
   overlap by default. Set both chunk inputs to override those values.
 - Re-indexing the same document replaces its previous chunks.
 - Empty files are skipped.
-- Sends sequential batches to the versioned `index-direct` endpoint with
-  retries on 429/5xx/network errors. Batches are also bounded by request bytes
-  and the API's chunk-count limit.
+- Sends sequential requests with retries on 429/5xx/network errors.
 - With `prune: true`, removes stale documents previously marked by this action
-  for the same repository and ref, within `paths` and outside `exclude`.
-- With `remove-legacy: true`, removes identifiable legacy chunks for files
+  for the same repository and ref with a selected extension, within `paths`
+  and outside `exclude`.
+- With `remove-legacy: true`, removes identifiable legacy chunks for Markdown files
   successfully indexed in the current run. Cleanup starts only after all
   indexing requests succeed.
 - Publishes a step summary and the outputs above.
@@ -123,14 +148,14 @@ curl --fail-with-body \
 - `401 invalid access token`: use a valid QDivZero account API key (`tk_...`)
   and confirm that it can access Retrieval.
 - Slug not found: check the slug and the account that owns the database.
-- No documents indexed: confirm that the Markdown files are tracked by Git and
-  match `paths`/`exclude`.
+- No documents indexed: confirm that the files are tracked by Git, have a
+  selected extension, and pass the path filters.
 
 ## Limitations
 
 - Cleanup is disabled by default. If enabled, it requires an API deployment
   with paginated chunk listing and grouped deletion. Pruning refuses to run
-  when no tracked Markdown files match the selected paths. Empty tracked files
+  when no tracked files match the filters. Empty tracked files
   are skipped and are not considered deleted.
 - Legacy cleanup is opt-in and only considers previously indexed records whose
   repository, ref, path, and legacy ID match a file indexed in the current run.
@@ -138,9 +163,9 @@ curl --fail-with-body \
 - If multiple repositories share one database, identical relative paths produce
   identical document IDs. Different refs of the same repository also share IDs.
   Use a separate database per repository and ref to avoid overwrites.
-- Indexing a single document larger than 12 MiB is not supported by this action;
-  `batch-size` does not bypass that bound. The action fails before indexing if
-  an individual document or a generated batch exceeds the supported chunk limit.
+- Markdown JSON requests are capped at 12 MiB. Attachments can be up to 50 MiB
+  each and require a Retrieval deployment with support for file uploads. The
+  API applies its extraction and chunk limits after upload.
 - The API uses fixed windows rather than Markdown-aware boundaries, and the
   action supplies file-level URLs rather than line anchors.
 - The API does not persist a document's custom chunk settings. Retain them if

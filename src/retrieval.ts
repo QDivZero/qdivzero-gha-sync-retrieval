@@ -1,10 +1,11 @@
 import type { QDivZeroClient } from "@qdivzero/qdivzero-js";
-import type { IndexDocument } from "./documents.js";
+import type { AttachmentDocument, IndexDocument, TextDocument } from "./documents.js";
 
 const TRANSIENT_STATUS = new Set([429, 500, 502, 503, 504]);
 const RETRY_DELAYS = [1000, 2000];
 const MAX_BATCH_BYTES = 12 * 1024 * 1024;
 const MAX_BATCH_CHUNKS = 10000;
+const INDEX_ENDPOINT = "/v1/flexible-vector-databases/{databaseID}/index-direct";
 
 export class ApiError extends Error {
   constructor(
@@ -18,8 +19,10 @@ export class ApiError extends Error {
 
 export interface RetrievalApi {
   listDatabases(): Promise<unknown>;
-  indexDirect(databaseId: string, documents: IndexDocument[], chunking?: ChunkingConfig): Promise<unknown>;
+  indexDirect(databaseId: string, batch: IndexBatch, chunking?: ChunkingConfig): Promise<unknown>;
 }
+
+type IndexBatch = TextDocument[] | AttachmentDocument;
 
 export interface ChunkingConfig { size: number; overlap: number }
 
@@ -42,10 +45,28 @@ function errorSuffix(error: unknown): string {
   }
 }
 
+function attachmentRequest(document: AttachmentDocument, chunking?: ChunkingConfig) {
+  const fields = {
+    id: document.id,
+    metadata: JSON.stringify(document.metadata),
+    ...(chunking === undefined ? {} : { chunking: JSON.stringify(chunking) }),
+  };
+  const form = new FormData();
+  for (const [field, value] of Object.entries(fields)) form.set(field, value);
+  form.set("file", document.file, document.filename);
+
+  return {
+    // The SDK schema describes the binary field as a string. Serialize it as multipart.
+    body: { ...fields, file: document.filename },
+    bodySerializer: () => form,
+    redirect: "error" as const,
+  };
+}
+
 export function createRetrievalApi(client: QDivZeroClient): RetrievalApi {
   return {
     async listDatabases(): Promise<unknown> {
-      const { data, error, response } = await client.GET("/flexible-vector-databases", {});
+      const { data, error, response } = await client.GET("/v1/flexible-vector-databases", {});
       if (response.status !== 200) {
         throw new ApiError(
           `Unable to list Retrieval databases: HTTP ${response.status}${errorSuffix(error)}`,
@@ -55,18 +76,16 @@ export function createRetrievalApi(client: QDivZeroClient): RetrievalApi {
       return data;
     },
 
-    async indexDirect(databaseId: string, documents: IndexDocument[], chunking?: ChunkingConfig): Promise<unknown> {
-      const body = { documents, ...(chunking === undefined ? {} : { chunking }) };
-      const { data, error, response } = await client.POST(
-        "/flexible-vector-databases/{databaseID}/index-direct",
-        {
-          params: { path: { databaseID: databaseId } },
-          body,
-        },
-      );
+    async indexDirect(databaseId, batch, chunking) {
+      const params = { path: { databaseID: databaseId } };
+      const request = Array.isArray(batch)
+        ? { body: { documents: batch, ...(chunking === undefined ? {} : { chunking }) } }
+        : attachmentRequest(batch, chunking);
+      const { data, error, response } = await client.POST(INDEX_ENDPOINT, { params, ...request });
       if (response.status !== 200) {
+        const subject = Array.isArray(batch) ? "" : ` for ${JSON.stringify(batch.metadata.path)}`;
         throw new ApiError(
-          `index-direct failed: HTTP ${response.status}${errorSuffix(error)}`,
+          `index-direct failed${subject}: HTTP ${response.status}${errorSuffix(error)}`,
           response.status,
         );
       }
@@ -149,10 +168,10 @@ export function* batchDocuments<T>(items: T[], batchSize: number): Generator<T[]
   }
 }
 
-export function* batchIndexDocuments(documents: IndexDocument[], batchSize: number, chunking?: ChunkingConfig, maxBytes = MAX_BATCH_BYTES): Generator<IndexDocument[]> {
+export function* batchIndexDocuments(documents: TextDocument[], batchSize: number, chunking?: ChunkingConfig, maxBytes = MAX_BATCH_BYTES): Generator<TextDocument[]> {
   if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error("batchSize must be a positive integer.");
   const baseBytes = Buffer.byteLength(JSON.stringify({ documents: [], ...(chunking === undefined ? {} : { chunking }) }), "utf8");
-  let batch: IndexDocument[] = [];
+  let batch: TextDocument[] = [];
   let bytes = baseBytes;
   let chunks = 0;
   for (const document of documents) {
@@ -187,13 +206,13 @@ function isTransient(error: unknown): boolean {
 async function indexBatchWithRetry(
   api: RetrievalApi,
   databaseId: string,
-  documents: IndexDocument[],
+  batch: IndexBatch,
   sleep: (ms: number) => Promise<void>,
   chunking?: ChunkingConfig,
 ): Promise<unknown> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await api.indexDirect(databaseId, documents, chunking);
+      return await api.indexDirect(databaseId, batch, chunking);
     } catch (error) {
       if (!isTransient(error) || attempt >= RETRY_DELAYS.length) {
         throw error;
@@ -217,7 +236,13 @@ export async function indexAll(
   batchSize: number,
   options: IndexAllOptions = {},
 ): Promise<{ indexed: number; batches: number; chunksIndexed?: number }> {
-  const batches = [...batchIndexDocuments(documents, batchSize, options.chunking)];
+  const text: TextDocument[] = [];
+  const attachments: AttachmentDocument[] = [];
+  for (const document of documents) {
+    if ("file" in document) attachments.push(document);
+    else text.push(document);
+  }
+  const batches: IndexBatch[] = [...batchIndexDocuments(text, batchSize, options.chunking), ...attachments];
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let indexed = 0;
   let chunksIndexed = 0;
@@ -225,13 +250,16 @@ export async function indexAll(
 
   for (let index = 0; index < batches.length; index += 1) {
     const batch = batches[index];
-    options.onBatch?.({ batch: index + 1, totalBatches: batches.length, size: batch.length });
+    const isTextBatch = Array.isArray(batch);
+    const size = isTextBatch ? batch.length : 1;
+    options.onBatch?.({ batch: index + 1, totalBatches: batches.length, size });
     const response = await indexBatchWithRetry(api, databaseId, batch, sleep, options.chunking);
-    if ((options.requireIndexedCount && (!isRecord(response) || response.indexed_count === undefined)) ||
-        (isRecord(response) && response.indexed_count !== undefined && response.indexed_count !== batch.length)) {
+    const indexedCount = isRecord(response) ? response.indexed_count : undefined;
+    const requireIndexedCount = options.requireIndexedCount || !isTextBatch;
+    if ((requireIndexedCount || indexedCount !== undefined) && indexedCount !== size) {
       throw new Error(`index-direct returned an unexpected indexed_count for batch ${index + 1}.`);
     }
-    indexed += batch.length;
+    indexed += size;
     if (isRecord(response) && Number.isSafeInteger(response.chunks_indexed_count) && (response.chunks_indexed_count as number) >= 0) {
       chunksIndexed += response.chunks_indexed_count as number;
     } else {

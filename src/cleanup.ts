@@ -1,5 +1,5 @@
-import { documentId } from "./documents.js";
-import { matchesMarkdownPath } from "./git.js";
+import { documentId, fileExtension } from "./documents.js";
+import { matchesDocumentPath } from "./git.js";
 
 export interface CleanupApi {
   listDocuments(databaseId: string, cursor?: string): Promise<unknown>;
@@ -13,6 +13,7 @@ export interface CleanupOptions {
   indexedPaths: string[];
   include: string[];
   exclude: string[];
+  extensions: string[];
   prune: boolean;
   removeLegacy: boolean;
 }
@@ -24,7 +25,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export async function cleanupDocuments(api: CleanupApi, databaseId: string, options: CleanupOptions): Promise<{ removed: number }> {
   if (!options.prune && !options.removeLegacy) return { removed: 0 };
   if (options.prune && options.trackedPaths.length === 0) {
-    throw new Error("Refusing to prune because no matching tracked Markdown files were found.");
+    throw new Error("Refusing to prune because no matching tracked files were found.");
   }
   const tracked = new Set(options.trackedPaths);
   const indexed = new Set(options.indexedPaths);
@@ -42,12 +43,16 @@ export async function cleanupDocuments(api: CleanupApi, databaseId: string, opti
       }
       if (!isRecord(doc.metadata)) continue;
       const { repo, ref, path, action } = doc.metadata;
-      if (repo !== options.repository || ref !== options.ref || typeof path !== "string" || !matchesMarkdownPath(path, options.include, options.exclude)) continue;
+      if (repo !== options.repository || ref !== options.ref || typeof path !== "string" ||
+          !matchesDocumentPath(path, options.include, options.exclude, options.extensions)) continue;
       const root = documentId(path);
       if (options.prune && action === "qdivzero-gha-sync-retrieval" && doc.parent_document_id === root && !tracked.has(path)) {
         toRemove.add(root);
       }
-      if (options.removeLegacy && (action === undefined || action === "qdivzero-gha-sync-retrieval") && indexed.has(path) && doc.id === doc.parent_document_id && /^\d+$/.test(doc.id.slice(root.length + 1)) && doc.id.startsWith(`${root}:`)) {
+      if (options.removeLegacy && fileExtension(path) === "md" &&
+          (action === undefined || action === "qdivzero-gha-sync-retrieval") &&
+          indexed.has(path) && doc.id === doc.parent_document_id &&
+          doc.id.startsWith(`${root}:`) && /^\d+$/.test(doc.id.slice(root.length + 1))) {
         toRemove.add(doc.id);
       }
     }

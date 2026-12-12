@@ -1,3 +1,5 @@
+import { SUPPORTED_EXTENSIONS } from "./documents.js";
+
 export class InputError extends Error {
   constructor(message: string) {
     super(message);
@@ -12,6 +14,7 @@ export interface ActionInputs {
   baseUrl: string;
   paths: string[];
   exclude: string[];
+  extensions: string[];
   batchSize: number;
   chunking?: { size: number; overlap: number };
   prune: boolean;
@@ -35,6 +38,20 @@ function parseLines(value: string): string[] {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
+}
+
+function parseExtensions(value: string): string[] {
+  const extensions = (value || "md")
+    .split(/[,\s]+/)
+    .filter(Boolean)
+    .map((part) => part.replace(/^\./, "").toLowerCase());
+  if (extensions.length === 0) throw new InputError("Input extensions must contain at least one file extension.");
+  for (const extension of extensions) {
+    if (!SUPPORTED_EXTENSIONS.has(extension)) {
+      throw new InputError(`Unsupported file extension ${JSON.stringify(extension)} in input extensions.`);
+    }
+  }
+  return [...new Set(extensions)];
 }
 
 function parseInteger(
@@ -120,6 +137,7 @@ export function readInputs(env: NodeJS.ProcessEnv = process.env): ActionInputs {
     baseUrl: normalizeBaseUrl(input(env, "base-url") || "https://api.qdiv0.com"),
     paths: parseLines(input(env, "paths")),
     exclude: parseLines(input(env, "exclude")),
+    extensions: parseExtensions(input(env, "extensions")),
     batchSize: parseInteger(env, "batch-size", 50, 1, 200),
     prune: parseBoolean(env, "prune"),
     removeLegacy: parseBoolean(env, "remove-legacy"),

@@ -5,6 +5,7 @@ import { documentId } from "../src/documents.js";
 const repo = "example/project";
 const ref = "main";
 const marker = "qdivzero-gha-sync-retrieval";
+const extensions = ["md"];
 const item = (path: string, extras: Record<string, unknown> = {}) => ({
   id: documentId(path), parent_document_id: documentId(path),
   metadata: { repo, ref, path, action: marker }, ...extras,
@@ -18,7 +19,7 @@ describe("cleanupDocuments", () => {
         .mockResolvedValueOnce({ documents: [{ ...first, id: "chunk-hash" }] }),
       purgeDocument: vi.fn().mockResolvedValue(undefined),
     };
-    const result = await cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["docs/live.md"], indexedPaths: ["docs/live.md"], include: ["docs/**"], exclude: [], prune: true, removeLegacy: false });
+    const result = await cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["docs/live.md"], indexedPaths: ["docs/live.md"], include: ["docs/**"], exclude: [], extensions, prune: true, removeLegacy: false });
     expect(result).toEqual({ removed: 1 });
     expect(api.purgeDocument).toHaveBeenCalledOnce();
     expect(api.purgeDocument).toHaveBeenCalledWith("db", documentId("docs/removed.md"));
@@ -34,19 +35,19 @@ describe("cleanupDocuments", () => {
       ] }),
       purgeDocument: vi.fn().mockResolvedValue(undefined),
     };
-    await cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["docs/live.md", "docs/blank.md"], indexedPaths: ["docs/live.md"], include: [], exclude: [], prune: false, removeLegacy: true });
+    await cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["docs/live.md", "docs/blank.md"], indexedPaths: ["docs/live.md"], include: [], exclude: [], extensions, prune: false, removeLegacy: true });
     expect(api.purgeDocument).toHaveBeenCalledExactlyOnceWith("db", legacy);
   });
 
   it("does not delete anything if pagination fails or repeats", async () => {
     const api: CleanupApi = { listDocuments: vi.fn().mockResolvedValue({ documents: [item("old.md")], next_cursor: "same" }), purgeDocument: vi.fn() };
-    await expect(cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["live.md"], indexedPaths: ["live.md"], include: [], exclude: [], prune: true, removeLegacy: false })).rejects.toThrow(/cursor/i);
+    await expect(cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["live.md"], indexedPaths: ["live.md"], include: [], exclude: [], extensions, prune: true, removeLegacy: false })).rejects.toThrow(/cursor/i);
     expect(api.purgeDocument).not.toHaveBeenCalled();
   });
 
   it("fails closed for old list responses that do not include parent IDs", async () => {
     const api: CleanupApi = { listDocuments: vi.fn().mockResolvedValue({ documents: [{ id: "old", metadata: { repo, ref, path: "old.md", action: marker } }] }), purgeDocument: vi.fn() };
-    await expect(cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["live.md"], indexedPaths: ["live.md"], include: [], exclude: [], prune: true, removeLegacy: false })).rejects.toThrow(/parent IDs/i);
+    await expect(cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["live.md"], indexedPaths: ["live.md"], include: [], exclude: [], extensions, prune: true, removeLegacy: false })).rejects.toThrow(/parent IDs/i);
     expect(api.purgeDocument).not.toHaveBeenCalled();
   });
 
@@ -57,13 +58,13 @@ describe("cleanupDocuments", () => {
       item("outside.md"),
       item("docs/excluded.md"),
     ] }), purgeDocument: vi.fn() };
-    await cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["docs/live.md"], indexedPaths: ["docs/live.md"], include: ["docs/**"], exclude: ["docs/excluded.md"], prune: true, removeLegacy: false });
+    await cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: ["docs/live.md"], indexedPaths: ["docs/live.md"], include: ["docs/**"], exclude: ["docs/excluded.md"], extensions, prune: true, removeLegacy: false });
     expect(api.purgeDocument).not.toHaveBeenCalled();
   });
 
   it("refuses pruning when no matching files were found", async () => {
     const api: CleanupApi = { listDocuments: vi.fn(), purgeDocument: vi.fn() };
-    await expect(cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: [], indexedPaths: [], include: [], exclude: [], prune: true, removeLegacy: false })).rejects.toThrow(/no matching/i);
+    await expect(cleanupDocuments(api, "db", { repository: repo, ref, trackedPaths: [], indexedPaths: [], include: [], exclude: [], extensions, prune: true, removeLegacy: false })).rejects.toThrow(/no matching/i);
     expect(api.listDocuments).not.toHaveBeenCalled();
   });
 });

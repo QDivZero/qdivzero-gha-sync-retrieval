@@ -17021,7 +17021,7 @@ var require_util7 = __commonJS({
     function isValidOpcode(opcode) {
       return isTextBinaryFrame(opcode) || isContinuationFrame(opcode) || isControlFrame(opcode);
     }
-    function parseExtensions(extensions) {
+    function parseExtensions2(extensions) {
       const position = { position: 0 };
       const extensionList = /* @__PURE__ */ new Map();
       while (position.position < extensions.length) {
@@ -17071,7 +17071,7 @@ var require_util7 = __commonJS({
       isContinuationFrame,
       isTextBinaryFrame,
       isValidOpcode,
-      parseExtensions,
+      parseExtensions: parseExtensions2,
       isValidClientWindowBits
     };
   }
@@ -17166,7 +17166,7 @@ var require_connection = __commonJS({
       kReceivedClose,
       kResponse
     } = require_symbols5();
-    var { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = require_util7();
+    var { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions: parseExtensions2 } = require_util7();
     var { channels } = require_diagnostics();
     var { CloseEvent } = require_events();
     var { makeRequest } = require_request2();
@@ -17234,7 +17234,7 @@ var require_connection = __commonJS({
           const secExtension = response.headersList.get("Sec-WebSocket-Extensions");
           let extensions;
           if (secExtension !== null) {
-            extensions = parseExtensions(secExtension);
+            extensions = parseExtensions2(secExtension);
             if (!extensions.has("permessage-deflate")) {
               failWebsocketConnection(ws, "Sec-WebSocket-Extensions header does not match.");
               return;
@@ -19155,8 +19155,6 @@ __export(main_exports, {
   run: () => run
 });
 module.exports = __toCommonJS(main_exports);
-var import_promises = require("node:fs/promises");
-var import_node_path2 = require("node:path");
 
 // node_modules/@actions/core/lib/command.js
 var os = __toESM(require("os"), 1);
@@ -20127,6 +20125,7 @@ function removeTrailingSlash(url) {
 var TokenManager = class {
   constructor(baseUrl, opts = {}) {
     this.baseUrl = baseUrl;
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.apply(opts);
   }
   baseUrl;
@@ -20149,50 +20148,105 @@ var TokenManager = class {
     return this.accessToken;
   }
   applyAuth(request) {
-    if (request.headers.has("Authorization")) return;
-    if (this.rawAuth) request.headers.set("Authorization", this.rawAuth);
-    else if (this.accessToken)
-      request.headers.set("Authorization", `Bearer ${this.accessToken}`);
-    else if (this.apiKey)
-      request.headers.set("Authorization", `Bearer ${this.apiKey}`);
+    const url = new URL(request.url);
+    if (url.origin !== new URL(this.baseUrl).origin) return;
+    if (!request.headers.has("Authorization")) {
+      if (this.rawAuth) request.headers.set("Authorization", this.rawAuth);
+      else if (this.accessToken)
+        this.setCookie(request, "qdiv0_access", this.accessToken);
+      else if (this.apiKey)
+        request.headers.set("Authorization", `Bearer ${this.apiKey}`);
+    }
+    if (url.pathname.endsWith("/auth/refresh") && this.refreshToken) {
+      this.setCookie(request, "qdiv0_refresh", this.refreshToken);
+    }
   }
-  canRefresh(path2) {
-    return path2 !== "/auth/login" && path2 !== "/auth/refresh" && (this.refreshToken !== "" || this.email !== "" && this.password !== "");
+  setCookie(request, name, value) {
+    const parts = (request.headers.get("cookie") ?? "").split(";").map((part) => part.trim()).filter((part) => part && part.split("=", 1)[0] !== name);
+    parts.push(`${name}=${value}`);
+    request.headers.set("cookie", parts.join("; "));
   }
-  async refreshNow() {
-    if (this.refreshing) return this.refreshing;
-    this.refreshing = this.doRefresh().finally(() => {
+  canRefresh(url) {
+    const parsed = new URL(url);
+    return parsed.origin === new URL(this.baseUrl).origin && !parsed.pathname.endsWith("/auth/login") && !parsed.pathname.endsWith("/auth/refresh") && (this.refreshToken !== "" || this.email !== "" && this.password !== "");
+  }
+  async login(email, password) {
+    if (this.refreshing) {
+      try {
+        await this.refreshing;
+      } catch {
+      }
+    }
+    this.email = email;
+    this.password = password;
+    this.refreshing = this.doRefresh(true).finally(() => {
       this.refreshing = null;
     });
     return this.refreshing;
   }
-  async doRefresh() {
-    if (this.refreshToken) {
-      const res = await fetch(`${this.baseUrl}/auth/refresh`, {
+  async refreshNow(sentAccess) {
+    if (sentAccess !== void 0 && this.accessToken && this.accessToken !== sentAccess)
+      return;
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = this.doRefresh(false).finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+  captureSession(response) {
+    if (response.url && new URL(response.url).origin !== new URL(this.baseUrl).origin)
+      return false;
+    let access2 = "";
+    let refresh = "";
+    for (const raw of response.headers.getSetCookie()) {
+      const [pair2, ...attributes] = raw.split(";");
+      if (attributes.some((part) => {
+        const match2 = /^\s*max-age\s*=\s*(-?\d+)\s*$/i.exec(part);
+        return match2 !== null && Number(match2[1]) <= 0;
+      }))
+        continue;
+      const pos = pair2.indexOf("=");
+      if (pos < 0) continue;
+      const name = pair2.slice(0, pos).trim();
+      const value = pair2.slice(pos + 1).trim();
+      if (name === "qdiv0_access") access2 = value;
+      if (name === "qdiv0_refresh") refresh = value;
+    }
+    if (!access2 || !refresh) return false;
+    this.accessToken = access2;
+    this.refreshToken = refresh;
+    return true;
+  }
+  async doRefresh(forceLogin) {
+    if (this.refreshToken && !forceLogin) {
+      const res = await fetch(`${this.baseUrl}/v1/auth/refresh`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ refresh_token: this.refreshToken })
+        headers: { cookie: `qdiv0_refresh=${this.refreshToken}` },
+        redirect: "manual"
       });
-      if (!res.ok)
+      if (res.status !== 200)
         throw new Error(`qdivzero: refresh token: status ${res.status}`);
-      const body = await res.json();
-      if (!body.access_token)
-        throw new Error("qdivzero: refresh token: empty access token");
-      this.accessToken = body.access_token;
+      if (!this.captureSession(res))
+        throw new Error("qdivzero: refresh token: missing session cookies");
       return;
     }
     if (this.email && this.password) {
-      const res = await fetch(`${this.baseUrl}/auth/login`, {
+      const res = await fetch(`${this.baseUrl}/v1/auth/login`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: this.email, password: this.password })
+        body: JSON.stringify({ email: this.email, password: this.password }),
+        redirect: "manual"
       });
-      if (!res.ok) throw new Error(`qdivzero: login: status ${res.status}`);
-      const body = await res.json();
-      if (!body.access_token)
-        throw new Error("qdivzero: login: empty access token");
-      this.accessToken = body.access_token;
-      if (body.refresh_token) this.refreshToken = body.refresh_token;
+      if (res.status !== 200)
+        throw new Error(`qdivzero: login: status ${res.status}`);
+      if (!this.captureSession(res)) {
+        const body = await res.json().catch(() => ({}));
+        if (body.next_step)
+          throw new Error(
+            `qdivzero: login: verification required: ${body.next_step}`
+          );
+        throw new Error("qdivzero: login: missing session cookies");
+      }
       return;
     }
     throw new Error("qdivzero: no refresh token or credentials available");
@@ -20202,15 +20256,20 @@ function authMiddleware(manager) {
   const sent = /* @__PURE__ */ new WeakMap();
   return {
     async onRequest({ request }) {
-      sent.set(request, request.clone());
+      sent.set(request, { original: request.clone(), access: manager.token });
       manager.applyAuth(request);
     },
     async onResponse({ request, response }) {
-      if (response.status === 401 && manager.canRefresh(new URL(request.url).pathname)) {
-        const original = sent.get(request);
+      const pathname = new URL(request.url).pathname;
+      if (response.status === 200 && (pathname.endsWith("/auth/login") || pathname.endsWith("/auth/refresh"))) {
+        manager.captureSession(response);
+      }
+      if (response.status === 401 && manager.canRefresh(request.url)) {
+        const entry = sent.get(request);
         sent.delete(request);
-        if (original) {
-          await manager.refreshNow();
+        if (entry) {
+          const { original, access: access2 } = entry;
+          await manager.refreshNow(access2);
           original.headers.delete("Authorization");
           manager.applyAuth(original);
           return fetch(original);
@@ -20275,13 +20334,95 @@ function createQDivZeroClient(opts = {}) {
   client.use(authMiddleware(manager));
   const wrapped = client;
   wrapped.login = async (email, password) => {
-    manager.apply({ email, password });
-    await manager.refreshNow();
+    await manager.login(email, password);
   };
   wrapped.refresh = async () => {
     await manager.refreshNow();
   };
   return wrapped;
+}
+
+// src/documents.ts
+var import_node_crypto = require("node:crypto");
+var import_node_fs2 = require("node:fs");
+var import_promises = require("node:fs/promises");
+var import_node_path2 = require("node:path");
+var SUPPORTED_EXTENSIONS = /* @__PURE__ */ new Set([
+  "md",
+  "pdf",
+  "docx",
+  "dotx",
+  "pptx",
+  "potx",
+  "xlsx",
+  "odt",
+  "ott",
+  "ods",
+  "ots",
+  "odp",
+  "otp",
+  "csv",
+  "asciidoc",
+  "adoc",
+  "html",
+  "htm",
+  "xhtml",
+  "vtt",
+  "xml",
+  "json",
+  "png",
+  "jpg",
+  "jpeg",
+  "tiff",
+  "tif",
+  "bmp",
+  "webp"
+]);
+var MAX_FILE_BYTES = 50 * 1024 * 1024;
+function encodePath(relativePath) {
+  return relativePath.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+}
+function fileExtension(relativePath) {
+  const filename = import_node_path2.posix.basename(relativePath);
+  const dot = filename.lastIndexOf(".");
+  return dot === -1 ? "" : filename.slice(dot + 1).toLowerCase();
+}
+function documentId(relativePath) {
+  return (0, import_node_crypto.createHash)("md5").update(relativePath).digest("hex");
+}
+function documentReference(relativePath, context) {
+  const filename = import_node_path2.posix.basename(relativePath);
+  return {
+    id: documentId(relativePath),
+    metadata: {
+      action: "qdivzero-gha-sync-retrieval",
+      repo: context.repository,
+      path: relativePath,
+      ref: context.refName,
+      commit: context.sha,
+      title: filename.replace(/\.[^.]+$/, "") || filename,
+      url: `${context.serverUrl}/${context.repository}/blob/${context.sha}/${encodePath(relativePath)}`
+    }
+  };
+}
+function buildDocument(relativePath, content, context) {
+  return { ...documentReference(relativePath, context), content };
+}
+async function readTrackedDocument(relativePath, context) {
+  const path2 = (0, import_node_path2.join)(context.workspace, relativePath);
+  if (fileExtension(relativePath) === "md") {
+    const content = await (0, import_promises.readFile)(path2, "utf8");
+    return content.trim() === "" ? void 0 : buildDocument(relativePath, content, context);
+  }
+  if (!(await (0, import_promises.lstat)(path2)).isFile()) {
+    throw new Error(`Attachment ${JSON.stringify(relativePath)} must be a regular file.`);
+  }
+  const file = await (0, import_node_fs2.openAsBlob)(path2);
+  if (file.size === 0) return void 0;
+  if (file.size > MAX_FILE_BYTES) {
+    throw new Error(`Attachment ${JSON.stringify(relativePath)} exceeds the Retrieval API limit of 50 MiB.`);
+  }
+  return { ...documentReference(relativePath, context), filename: import_node_path2.posix.basename(relativePath), file };
 }
 
 // src/inputs.ts
@@ -20296,6 +20437,16 @@ function input(env, name) {
 }
 function parseLines(value) {
   return value.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+}
+function parseExtensions(value) {
+  const extensions = (value || "md").split(/[,\s]+/).filter(Boolean).map((part) => part.replace(/^\./, "").toLowerCase());
+  if (extensions.length === 0) throw new InputError("Input extensions must contain at least one file extension.");
+  for (const extension of extensions) {
+    if (!SUPPORTED_EXTENSIONS.has(extension)) {
+      throw new InputError(`Unsupported file extension ${JSON.stringify(extension)} in input extensions.`);
+    }
+  }
+  return [...new Set(extensions)];
 }
 function parseInteger(env, name, fallback, min, max) {
   const raw = input(env, name);
@@ -20366,6 +20517,7 @@ function readInputs(env = process.env) {
     baseUrl: normalizeBaseUrl(input(env, "base-url") || "https://api.qdiv0.com"),
     paths: parseLines(input(env, "paths")),
     exclude: parseLines(input(env, "exclude")),
+    extensions: parseExtensions(input(env, "extensions")),
     batchSize: parseInteger(env, "batch-size", 50, 1, 200),
     prune: parseBoolean(env, "prune"),
     removeLegacy: parseBoolean(env, "remove-legacy"),
@@ -22717,12 +22869,12 @@ minimatch.unescape = unescape;
 
 // src/git.ts
 var execFileAsync = (0, import_node_util.promisify)(import_node_child_process.execFile);
-function matchesMarkdownPath(file, include, exclude) {
-  if (!/\.md$/i.test(file)) return false;
+function matchesDocumentPath(file, include, exclude, extensions) {
+  if (!extensions.includes(fileExtension(file))) return false;
   const included = include.length === 0 || include.some((pattern) => minimatch(file, pattern, { dot: true }));
   return included && !exclude.some((pattern) => minimatch(file, pattern, { dot: true }));
 }
-async function listTrackedMarkdown(workspace, include, exclude) {
+async function listTrackedDocuments(workspace, include, exclude, extensions) {
   let stdout;
   try {
     const result = await execFileAsync("git", ["-C", workspace, "ls-files", "-z"], {
@@ -22733,35 +22885,7 @@ async function listTrackedMarkdown(workspace, include, exclude) {
     const message = error2 instanceof Error ? error2.message : String(error2);
     throw new Error(`Unable to list tracked files in ${workspace}: ${message}`);
   }
-  return stdout.split("\0").filter((file) => file.length > 0 && /\.md$/i.test(file)).map((file) => file.replaceAll("\\", "/")).filter((file) => matchesMarkdownPath(file, include, exclude)).sort();
-}
-
-// src/documents.ts
-var import_node_crypto = require("node:crypto");
-function encodePath(relativePath) {
-  return relativePath.split("/").map((segment) => encodeURIComponent(segment)).join("/");
-}
-function fileTitle(relativePath) {
-  const base = relativePath.split("/").pop() ?? relativePath;
-  return base.replace(/\.md$/i, "") || base;
-}
-function documentId(relativePath) {
-  return (0, import_node_crypto.createHash)("md5").update(relativePath).digest("hex");
-}
-function buildDocument(relativePath, content, context) {
-  return {
-    id: documentId(relativePath),
-    content,
-    metadata: {
-      action: "qdivzero-gha-sync-retrieval",
-      repo: context.repository,
-      path: relativePath,
-      ref: context.refName,
-      commit: context.sha,
-      title: fileTitle(relativePath),
-      url: `${context.serverUrl}/${context.repository}/blob/${context.sha}/${encodePath(relativePath)}`
-    }
-  };
+  return stdout.split("\0").filter((file) => file.length > 0 && matchesDocumentPath(file, include, exclude, extensions)).sort();
 }
 
 // src/retrieval.ts
@@ -22769,6 +22893,7 @@ var TRANSIENT_STATUS = /* @__PURE__ */ new Set([429, 500, 502, 503, 504]);
 var RETRY_DELAYS = [1e3, 2e3];
 var MAX_BATCH_BYTES = 12 * 1024 * 1024;
 var MAX_BATCH_CHUNKS = 1e4;
+var INDEX_ENDPOINT = "/v1/flexible-vector-databases/{databaseID}/index-direct";
 var ApiError = class extends Error {
   constructor(message, status) {
     super(message);
@@ -22789,10 +22914,26 @@ function errorSuffix(error2) {
     return `: ${String(error2).slice(0, 2e3)}`;
   }
 }
+function attachmentRequest(document, chunking) {
+  const fields = {
+    id: document.id,
+    metadata: JSON.stringify(document.metadata),
+    ...chunking === void 0 ? {} : { chunking: JSON.stringify(chunking) }
+  };
+  const form = new FormData();
+  for (const [field, value] of Object.entries(fields)) form.set(field, value);
+  form.set("file", document.file, document.filename);
+  return {
+    // The SDK schema describes the binary field as a string. Serialize it as multipart.
+    body: { ...fields, file: document.filename },
+    bodySerializer: () => form,
+    redirect: "error"
+  };
+}
 function createRetrievalApi(client) {
   return {
     async listDatabases() {
-      const { data, error: error2, response } = await client.GET("/flexible-vector-databases", {});
+      const { data, error: error2, response } = await client.GET("/v1/flexible-vector-databases", {});
       if (response.status !== 200) {
         throw new ApiError(
           `Unable to list Retrieval databases: HTTP ${response.status}${errorSuffix(error2)}`,
@@ -22801,18 +22942,14 @@ function createRetrievalApi(client) {
       }
       return data;
     },
-    async indexDirect(databaseId, documents, chunking) {
-      const body = { documents, ...chunking === void 0 ? {} : { chunking } };
-      const { data, error: error2, response } = await client.POST(
-        "/flexible-vector-databases/{databaseID}/index-direct",
-        {
-          params: { path: { databaseID: databaseId } },
-          body
-        }
-      );
+    async indexDirect(databaseId, batch, chunking) {
+      const params = { path: { databaseID: databaseId } };
+      const request = Array.isArray(batch) ? { body: { documents: batch, ...chunking === void 0 ? {} : { chunking } } } : attachmentRequest(batch, chunking);
+      const { data, error: error2, response } = await client.POST(INDEX_ENDPOINT, { params, ...request });
       if (response.status !== 200) {
+        const subject = Array.isArray(batch) ? "" : ` for ${JSON.stringify(batch.metadata.path)}`;
         throw new ApiError(
-          `index-direct failed: HTTP ${response.status}${errorSuffix(error2)}`,
+          `index-direct failed${subject}: HTTP ${response.status}${errorSuffix(error2)}`,
           response.status
         );
       }
@@ -22903,10 +23040,10 @@ function isTransient(error2) {
   }
   return true;
 }
-async function indexBatchWithRetry(api, databaseId, documents, sleep, chunking) {
+async function indexBatchWithRetry(api, databaseId, batch, sleep, chunking) {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await api.indexDirect(databaseId, documents, chunking);
+      return await api.indexDirect(databaseId, batch, chunking);
     } catch (error2) {
       if (!isTransient(error2) || attempt >= RETRY_DELAYS.length) {
         throw error2;
@@ -22916,19 +23053,29 @@ async function indexBatchWithRetry(api, databaseId, documents, sleep, chunking) 
   }
 }
 async function indexAll(api, databaseId, documents, batchSize, options = {}) {
-  const batches = [...batchIndexDocuments(documents, batchSize, options.chunking)];
+  const text = [];
+  const attachments = [];
+  for (const document of documents) {
+    if ("file" in document) attachments.push(document);
+    else text.push(document);
+  }
+  const batches = [...batchIndexDocuments(text, batchSize, options.chunking), ...attachments];
   const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   let indexed = 0;
   let chunksIndexed = 0;
   let hasChunkCounts = true;
   for (let index = 0; index < batches.length; index += 1) {
     const batch = batches[index];
-    options.onBatch?.({ batch: index + 1, totalBatches: batches.length, size: batch.length });
+    const isTextBatch = Array.isArray(batch);
+    const size = isTextBatch ? batch.length : 1;
+    options.onBatch?.({ batch: index + 1, totalBatches: batches.length, size });
     const response = await indexBatchWithRetry(api, databaseId, batch, sleep, options.chunking);
-    if (options.requireIndexedCount && (!isRecord(response) || response.indexed_count === void 0) || isRecord(response) && response.indexed_count !== void 0 && response.indexed_count !== batch.length) {
+    const indexedCount = isRecord(response) ? response.indexed_count : void 0;
+    const requireIndexedCount = options.requireIndexedCount || !isTextBatch;
+    if ((requireIndexedCount || indexedCount !== void 0) && indexedCount !== size) {
       throw new Error(`index-direct returned an unexpected indexed_count for batch ${index + 1}.`);
     }
-    indexed += batch.length;
+    indexed += size;
     if (isRecord(response) && Number.isSafeInteger(response.chunks_indexed_count) && response.chunks_indexed_count >= 0) {
       chunksIndexed += response.chunks_indexed_count;
     } else {
@@ -22973,7 +23120,7 @@ function isRecord2(value) {
 async function cleanupDocuments(api, databaseId, options) {
   if (!options.prune && !options.removeLegacy) return { removed: 0 };
   if (options.prune && options.trackedPaths.length === 0) {
-    throw new Error("Refusing to prune because no matching tracked Markdown files were found.");
+    throw new Error("Refusing to prune because no matching tracked files were found.");
   }
   const tracked = new Set(options.trackedPaths);
   const indexed = new Set(options.indexedPaths);
@@ -22991,12 +23138,12 @@ async function cleanupDocuments(api, databaseId, options) {
       }
       if (!isRecord2(doc.metadata)) continue;
       const { repo, ref, path: path2, action } = doc.metadata;
-      if (repo !== options.repository || ref !== options.ref || typeof path2 !== "string" || !matchesMarkdownPath(path2, options.include, options.exclude)) continue;
+      if (repo !== options.repository || ref !== options.ref || typeof path2 !== "string" || !matchesDocumentPath(path2, options.include, options.exclude, options.extensions)) continue;
       const root = documentId(path2);
       if (options.prune && action === "qdivzero-gha-sync-retrieval" && doc.parent_document_id === root && !tracked.has(path2)) {
         toRemove.add(root);
       }
-      if (options.removeLegacy && (action === void 0 || action === "qdivzero-gha-sync-retrieval") && indexed.has(path2) && doc.id === doc.parent_document_id && /^\d+$/.test(doc.id.slice(root.length + 1)) && doc.id.startsWith(`${root}:`)) {
+      if (options.removeLegacy && fileExtension(path2) === "md" && (action === void 0 || action === "qdivzero-gha-sync-retrieval") && indexed.has(path2) && doc.id === doc.parent_document_id && doc.id.startsWith(`${root}:`) && /^\d+$/.test(doc.id.slice(root.length + 1))) {
         toRemove.add(doc.id);
       }
     }
@@ -23048,12 +23195,12 @@ async function run() {
   const api = createRetrievalApi(
     createQDivZeroClient({
       apiKey: inputs.apiKey,
-      baseUrl,
+      baseUrl: baseUrl.replace(/\/v1$/, ""),
       loadCredentialsFile: false
     })
   );
   const databaseId = await resolveDatabaseID(api, inputs.databaseId, inputs.databaseSlug);
-  const files = await listTrackedMarkdown(context.workspace, inputs.paths, inputs.exclude);
+  const files = await listTrackedDocuments(context.workspace, inputs.paths, inputs.exclude, inputs.extensions);
   const cleanup = (indexedPaths) => cleanupDocuments(createCleanupApi(baseUrl, inputs.apiKey), databaseId, {
     repository: context.repository,
     ref: context.refName,
@@ -23061,12 +23208,13 @@ async function run() {
     indexedPaths,
     include: inputs.paths,
     exclude: inputs.exclude,
+    extensions: inputs.extensions,
     prune: inputs.prune,
     removeLegacy: inputs.removeLegacy
   });
   if (files.length === 0) {
-    if (inputs.prune) throw new Error("Refusing to prune because no matching tracked Markdown files were found.");
-    warning("No tracked Markdown files matched the configured paths or exclude patterns.");
+    if (inputs.prune) throw new Error("Refusing to prune because no matching tracked files were found.");
+    warning("No tracked files matched the configured extensions and path patterns.");
     await publishSummary({
       databaseId,
       files: 0,
@@ -23079,18 +23227,15 @@ async function run() {
   let skipped = 0;
   const documents = [];
   for (const file of files) {
-    const source = await (0, import_promises.readFile)((0, import_node_path2.join)(context.workspace, file), "utf8");
-    if (source.trim() === "") {
-      skipped += 1;
-      continue;
-    }
-    documents.push(buildDocument(file, source, context));
+    const document = await readTrackedDocument(file, context);
+    if (document === void 0) skipped += 1;
+    else documents.push(document);
   }
   if (skipped > 0) {
-    warning(`${skipped} empty Markdown file(s) skipped.`);
+    warning(`Skipped ${skipped} empty file(s).`);
   }
   if (documents.length === 0) {
-    warning("No indexable Markdown content found.");
+    warning("No indexable content found in the selected files.");
     const { removed: removed2 } = inputs.prune ? await cleanup([]) : { removed: 0 };
     await publishSummary({
       databaseId,

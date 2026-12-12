@@ -1,5 +1,5 @@
 name: QDivZero Sync Retrieval
-description: Index tracked Markdown files into a QDivZero Retrieval database
+description: Index tracked Markdown, PDFs, and other supported files into QDivZero Retrieval
 author: QDivZero
 
 inputs:
@@ -17,15 +17,19 @@ inputs:
     required: false
     default: https://api.qdiv0.com
   paths:
-    description: Newline-separated glob patterns of Markdown files to include
+    description: Newline-separated glob patterns of files to include
     required: false
     default: ""
   exclude:
     description: Newline-separated glob patterns to exclude
     required: false
     default: ""
+  extensions:
+    description: Comma- or whitespace-separated file extensions, such as md,pdf,docx
+    required: false
+    default: md
   batch-size:
-    description: Documents per index-direct request
+    description: Markdown documents per index-direct request
     required: false
     default: "50"
   chunk-size:
@@ -47,7 +51,7 @@ outputs:
   database-id:
     description: Resolved Retrieval database ID
   files:
-    description: Number of Markdown files scanned
+    description: Number of matching tracked files scanned
   documents:
     description: Number of documents sent to the API
   indexed:
