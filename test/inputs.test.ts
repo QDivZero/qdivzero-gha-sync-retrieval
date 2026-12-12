@@ -24,6 +24,7 @@ describe("readInputs", () => {
       baseUrl: "https://api.qdiv0.com",
       paths: ["docs/**/*.md", "README.md"],
       exclude: ["docs/private/**"],
+      extensions: ["md"],
       batchSize: 25,
       prune: false,
       removeLegacy: false,
@@ -37,6 +38,12 @@ describe("readInputs", () => {
     expect(inputs.exclude).toEqual([]);
     expect(inputs.batchSize).toBe(50);
     expect(inputs.databaseSlug).toBe("docs");
+  });
+
+  it("normalizes selected extensions and rejects unsupported formats", () => {
+    const inputs = readInputs({ ...baseEnv, "INPUT_EXTENSIONS": "md, .PDF\nDOCX, pdf" });
+    expect(inputs.extensions).toEqual(["md", "pdf", "docx"]);
+    expect(() => readInputs({ ...baseEnv, "INPUT_EXTENSIONS": "md,zip" })).toThrow(/unsupported.*zip/i);
   });
 
   it("rejects a missing API key", () => {

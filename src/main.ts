@@ -1,10 +1,8 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import * as core from "@actions/core";
 import { createQDivZeroClient } from "@qdivzero/qdivzero-js";
 import { readGitHubContext, readInputs, versionedBaseUrl } from "./inputs.js";
-import { listTrackedMarkdown } from "./git.js";
-import { buildDocument, type IndexDocument } from "./documents.js";
+import { listTrackedDocuments } from "./git.js";
+import { readTrackedDocument, type IndexDocument } from "./documents.js";
 import { ApiError, createRetrievalApi, indexAll, resolveDatabaseID } from "./retrieval.js";
 import { publishSummary } from "./summary.js";
 import { cleanupDocuments, createCleanupApi } from "./cleanup.js";
@@ -13,18 +11,18 @@ export async function run(): Promise<void> {
   const inputs = readInputs();
   core.setSecret(inputs.apiKey);
   const context = readGitHubContext();
-	const baseUrl = versionedBaseUrl(inputs.baseUrl);
+  const baseUrl = versionedBaseUrl(inputs.baseUrl);
 
   const api = createRetrievalApi(
     createQDivZeroClient({
       apiKey: inputs.apiKey,
-      baseUrl,
+      baseUrl: baseUrl.replace(/\/v1$/, ""),
       loadCredentialsFile: false,
     }),
   );
 
   const databaseId = await resolveDatabaseID(api, inputs.databaseId, inputs.databaseSlug);
-  const files = await listTrackedMarkdown(context.workspace, inputs.paths, inputs.exclude);
+  const files = await listTrackedDocuments(context.workspace, inputs.paths, inputs.exclude, inputs.extensions);
   const cleanup = (indexedPaths: string[]) => cleanupDocuments(createCleanupApi(baseUrl, inputs.apiKey), databaseId, {
     repository: context.repository,
     ref: context.refName,
@@ -32,13 +30,14 @@ export async function run(): Promise<void> {
     indexedPaths,
     include: inputs.paths,
     exclude: inputs.exclude,
+    extensions: inputs.extensions,
     prune: inputs.prune,
     removeLegacy: inputs.removeLegacy,
   });
 
   if (files.length === 0) {
-    if (inputs.prune) throw new Error("Refusing to prune because no matching tracked Markdown files were found.");
-    core.warning("No tracked Markdown files matched the configured paths or exclude patterns.");
+    if (inputs.prune) throw new Error("Refusing to prune because no matching tracked files were found.");
+    core.warning("No tracked files matched the configured extensions and path patterns.");
     await publishSummary({
       databaseId,
       files: 0,
@@ -53,20 +52,17 @@ export async function run(): Promise<void> {
   const documents: IndexDocument[] = [];
 
   for (const file of files) {
-    const source = await readFile(join(context.workspace, file), "utf8");
-    if (source.trim() === "") {
-      skipped += 1;
-      continue;
-    }
-    documents.push(buildDocument(file, source, context));
+    const document = await readTrackedDocument(file, context);
+    if (document === undefined) skipped += 1;
+    else documents.push(document);
   }
 
   if (skipped > 0) {
-    core.warning(`${skipped} empty Markdown file(s) skipped.`);
+    core.warning(`Skipped ${skipped} empty file(s).`);
   }
 
   if (documents.length === 0) {
-    core.warning("No indexable Markdown content found.");
+    core.warning("No indexable content found in the selected files.");
     const { removed } = inputs.prune ? await cleanup([]) : { removed: 0 };
     await publishSummary({
       databaseId,

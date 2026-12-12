@@ -1,19 +1,21 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { minimatch } from "minimatch";
+import { fileExtension } from "./documents.js";
 
 const execFileAsync = promisify(execFile);
 
-export function matchesMarkdownPath(file: string, include: string[], exclude: string[]): boolean {
-  if (!/\.md$/i.test(file)) return false;
+export function matchesDocumentPath(file: string, include: string[], exclude: string[], extensions: string[]): boolean {
+  if (!extensions.includes(fileExtension(file))) return false;
   const included = include.length === 0 || include.some((pattern) => minimatch(file, pattern, { dot: true }));
   return included && !exclude.some((pattern) => minimatch(file, pattern, { dot: true }));
 }
 
-export async function listTrackedMarkdown(
+export async function listTrackedDocuments(
   workspace: string,
   include: string[],
   exclude: string[],
+  extensions: string[],
 ): Promise<string[]> {
   let stdout: string;
   try {
@@ -28,8 +30,6 @@ export async function listTrackedMarkdown(
 
   return stdout
     .split("\0")
-    .filter((file) => file.length > 0 && /\.md$/i.test(file))
-    .map((file) => file.replaceAll("\\", "/"))
-    .filter((file) => matchesMarkdownPath(file, include, exclude))
+    .filter((file) => file.length > 0 && matchesDocumentPath(file, include, exclude, extensions))
     .sort();
 }
